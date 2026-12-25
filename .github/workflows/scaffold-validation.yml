@@ -22,20 +22,16 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Validate TOML and Kaggle metadata
+      - name: Install package and test dependencies (CPU PyTorch)
         run: |
-          python - <<'PY'
-          import json
-          import tomllib
-          from pathlib import Path
+          python -m pip install --upgrade pip
+          python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu -e ".[dev]"
 
-          for name in ("pyproject.toml", "kaggle/config/experiment.toml"):
-              with Path(name).open("rb") as stream:
-                  tomllib.load(stream)
+      - name: Lint with ruff
+        run: ruff check src tests scripts
 
-          metadata = json.loads(Path("kaggle/kernel-metadata.json").read_text())
-          assert metadata["code_file"] == "indodiscourse_mtl.ipynb"
-          assert metadata["kernel_type"] == "notebook"
-          assert metadata["enable_gpu"] == "true"
-          assert metadata["enable_internet"] == "true"
-          PY
+      - name: Verify generated Kaggle notebooks are in sync
+        run: python scripts/generate_notebooks.py --check
+
+      - name: Run unit and scaffold tests
+        run: pytest -v
