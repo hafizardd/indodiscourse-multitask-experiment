@@ -1,0 +1,15 @@
+{
+  "id": "lituldust/indodiscourse-02-prepare-data-splits",
+  "title": "IndoDiscourse 02 - Data Prep Splits and Tokenization",
+  "code_file": "indodiscourse_02_prepare_data_splits.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": "true",
+  "enable_gpu": "false",
+  "enable_internet": "true",
+  "machine_shape": "",
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}

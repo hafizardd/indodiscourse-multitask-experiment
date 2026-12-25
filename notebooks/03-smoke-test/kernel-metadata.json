@@ -1,0 +1,17 @@
+{
+  "id": "lituldust/indodiscourse-03-smoke-test",
+  "title": "IndoDiscourse 03 - GPU Smoke Test",
+  "code_file": "indodiscourse_03_smoke_test.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": "true",
+  "enable_gpu": "true",
+  "enable_internet": "true",
+  "machine_shape": "",
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": [
+    "lituldust/indodiscourse-02-prepare-data-splits"
+  ],
+  "model_sources": []
+}
