@@ -1,0 +1,17 @@
+{
+  "id": "lituldust/indodiscourse-04-train-fold4",
+  "title": "IndoDiscourse 04 - Train Fold 4 (15 Runs)",
+  "code_file": "indodiscourse_04_train_fold4.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": "true",
+  "enable_gpu": "true",
+  "enable_internet": "true",
+  "machine_shape": "",
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": [
+    "lituldust/indodiscourse-02-prepare-data-splits"
+  ],
+  "model_sources": []
+}

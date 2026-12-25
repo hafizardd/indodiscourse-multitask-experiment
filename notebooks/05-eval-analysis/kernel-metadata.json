@@ -1,0 +1,22 @@
+{
+  "id": "lituldust/indodiscourse-05-eval-analysis",
+  "title": "IndoDiscourse 05 - Evaluation Bootstrap and Error Analysis",
+  "code_file": "indodiscourse_05_eval_analysis.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": "true",
+  "enable_gpu": "false",
+  "enable_internet": "true",
+  "machine_shape": "",
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": [
+    "lituldust/indodiscourse-02-prepare-data-splits",
+    "lituldust/indodiscourse-04-train-fold1",
+    "lituldust/indodiscourse-04-train-fold2",
+    "lituldust/indodiscourse-04-train-fold3",
+    "lituldust/indodiscourse-04-train-fold4",
+    "lituldust/indodiscourse-04-train-fold5"
+  ],
+  "model_sources": []
+}
