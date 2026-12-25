@@ -1,0 +1,158 @@
+[experiment]
+slug = "indodiscourse-multitask-experiment"
+proposal_date = "2026-12-23"
+status = "ready_for_kaggle"
+planned_training_runs = 75
+kaggle_username = "lituldust"
+repo_url = "https://github.com/hafizardd/indodiscourse-multitask-experiment.git"
+default_repo_ref = "main"
+
+[dataset]
+repo_id = "Exqrch/IndoDiscourse"
+configuration = "main"
+revision = "8af8c0f00b05633c05cc41fbd7650178ababc892"
+filename = "indotoxic2024_annotated_data_v2_final.jsonl"
+sha256 = "94bb43546f5040a606a8d842694b7d490df043051377a6580e1e95ad2c7334e7"
+main_rows = 28448
+annotator_config_rows = 29
+dataset_aggregate_rows = 28477
+expected_final_rows = 24855
+expected_unique_clusters = 23040
+expected_single_annotator_rows = 15747
+expected_multi_annotator_rows = 9108
+expected_noise_or_spam_paired_rows = 1362
+known_null_text_row_index = 10295
+known_null_text_label_pair = [0, 0]
+include_annotator_demographics = false
+public_mirror = false
+redistribution_confirmation_required = true
+
+[dataset.schema]
+text_id = "string"
+annotators_id = "list[string]"
+text = "string|null"
+initial_paragraph = "string"
+topic = "string"
+is_noise_or_spam_text = "list[string]"
+related_to_election_2024 = "list[string]"
+toxicity = "list[string]"
+polarized = "list[string]"
+profanity_obscenity = "list[string]"
+threat_incitement_to_violence = "list[string]"
+insults = "list[string]"
+identity_attack = "list[string]"
+sexually_explicit = "list[string]"
+
+[dataset.sample]
+label_rule = "strict_majority_per_task"
+exclude_row_if_either_task_tied = true
+exclude_missing_text = ["null", "empty", "whitespace_only"]
+retain_noise_or_spam = true
+retain_duplicate_rows = true
+group_key_normalization = ["NFKC", "casefold", "strip", "collapse_whitespace"]
+preserve_original_text_for_model = true
+manual_text_cleanup = false
+mask_aggregate_counts_below = 10
+raw_cache_dir = "/tmp"
+tokenizer_batch_size = 512
+
+[model]
+repo_id = "indolem/indobertweet-base-uncased"
+revision = "32e28c05b47e33b6675d2670a1745c50a65e987a"
+training_method = "full_fine_tuning"
+add_pooling_layer = false
+representation = "cls_last_hidden_state"
+max_length = 512
+padding_strategy = "dynamic"
+dropout = 0.1
+layer_norm_eps = 1e-12
+pass_token_type_ids = false
+num_labels = 2
+
+[split]
+strategy = "StratifiedGroupKFold"
+folds = 5
+shuffle = true
+random_state = 42
+stratify_on_joint_label_pair = true
+group_column = "group_key"
+rotation = "cyclic_3_train_1_val_1_test"
+val_fold_formula = "(k % 5) + 1"
+train_rows = 14913
+val_rows = 4971
+test_rows = 4971
+class_weights = "inverse_frequency_train_fold_only"
+same_split_for_all_conditions = true
+
+[training]
+conditions = [
+  "stl_toxicity",
+  "stl_polarization",
+  "mtl_lambda_03",
+  "mtl_lambda_05",
+  "mtl_lambda_07",
+]
+mtl_lambdas = [0.3, 0.5, 0.7]
+seeds = [42, 43, 44]
+epochs = 3
+steps_per_epoch = 933
+total_training_steps = 2799
+microbatch_size = 2
+gradient_accumulation_steps = 8
+effective_batch_size = 16
+eval_batch_size = 64
+precision = "fp16"
+loss_precision = "fp32"
+eval_precision = "fp32"
+max_grad_norm = 1.0
+checkpoint_metric_stl = "val_macro_f1_task"
+checkpoint_metric_mtl = "val_macro_f1_equal_mean"
+prediction_tie_class = 0
+data_order_strategy = "shared_pre_generated_per_fold_seed_epoch"
+checkpoint_retention = "delete_after_oof_saved"
+resume_boundary = "completed_run"
+
+[training.optimizer]
+name = "AdamW"
+lr = 5e-5
+weight_decay = 0.01
+betas = [0.9, 0.999]
+epsilon = 1e-8
+lr_scheduler = "linear"
+warmup_steps = 0
+hold_scheduler_on_overflow = true
+
+[evaluation]
+primary_metric = "macro_f1_per_task"
+secondary_metrics = ["precision", "recall", "per_class_f1", "confusion_matrix"]
+zero_division = 0
+lambda_selection_scope = "per_fold_3seed_mean_val_macro_f1"
+lambda_tie_break = [0.5, 0.7, 0.3]
+paired_comparison = "mtl_selected_minus_matching_stl"
+bootstrap_method = "paired_cluster_bootstrap"
+bootstrap_resamples = 10000
+bootstrap_seed = 42
+confidence_level = 0.95
+error_analysis_quadrants = ["0_0", "0_1", "1_0", "1_1"]
+error_analysis_aggregation = "per_seed_then_mean_over_3_seeds"
+
+[smoke_test]
+fold = 1
+train_rows = 160
+val_rows = 64
+test_rows = 64
+epochs = 1
+seed = 42
+conditions = ["stl_toxicity", "stl_polarization", "mtl_lambda_05"]
+included_in_results = false
+
+[kaggle]
+eda_slug = "lituldust/indodiscourse-01-eda"
+prepare_slug = "lituldust/indodiscourse-02-prepare-data-splits"
+smoke_slug = "lituldust/indodiscourse-03-smoke-test"
+train_fold1_slug = "lituldust/indodiscourse-04-train-fold1"
+train_fold2_slug = "lituldust/indodiscourse-04-train-fold2"
+train_fold3_slug = "lituldust/indodiscourse-04-train-fold3"
+train_fold4_slug = "lituldust/indodiscourse-04-train-fold4"
+train_fold5_slug = "lituldust/indodiscourse-04-train-fold5"
+eval_slug = "lituldust/indodiscourse-05-eval-analysis"

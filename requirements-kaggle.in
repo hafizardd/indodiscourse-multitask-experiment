@@ -1,8 +1,9 @@
-# Keep the CUDA-enabled PyTorch build supplied by the Kaggle image.
-# Pin resolved versions in requirements-kaggle.txt after the first Kaggle smoke run.
-datasets
+# Keep the CUDA-enabled PyTorch build preinstalled on Kaggle GPU images.
+# Pin resolved versions in a private run report after the first smoke test.
 matplotlib
 numpy
 pandas
+pyarrow
 scikit-learn
+scipy
 transformers
