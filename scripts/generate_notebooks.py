@@ -54,6 +54,7 @@ required_pkgs = {{
     "pyarrow": "pyarrow",
     "scipy": "scipy",
     "sklearn": "scikit-learn",
+    "tqdm": "tqdm",
     "transformers": "transformers",
 }}
 missing = [pkg for mod, pkg in required_pkgs.items() if importlib.util.find_spec(mod) is None]
@@ -835,6 +836,7 @@ out_dir = work_root / "smoke_test"
     cfg=cfg,
     repo_root=repo_root,
     device=device,
+    show_progress=True,
 )
 print("=== HASIL SMOKE TEST (DIKECUALIKAN DARI HASIL SKRIPSI) ===")
 display(smoke_df)
@@ -873,6 +875,7 @@ Bobot model (*checkpoint*) dihapus otomatis setelah prediksi validasi dan OOF *t
 CONDITIONS_FILTER = None  # Misal: ["stl_toxicity", "stl_polarization"] untuk batch parsial
 SEEDS_FILTER = None       # Misal: [42, 43]
 RESUME_FROM_DIRS = []     # Tambahkan path folder output lama jika melanjutkan run yang terputus
+SHOW_PROGRESS = True      # Progress bar tqdm (step/epoch/session + ETA fold)
 """,
             ),
             ("md", "## 1. Bootstrap Repositori dan Verifikasi Input"),
@@ -918,8 +921,31 @@ out_dir = work_root / f"fold_{FOLD}"
             ("md", f"## 2. Jalankan 15 Sesi Pelatihan Fold {fold_k}"),
             (
                 "code",
-                """def _log_progress(idx, total, manifest, resumed):
+                """import time
+from datetime import datetime, timedelta
+
+from tqdm.auto import tqdm
+
+from indodiscourse_mtl.training import format_duration
+
+fold_t0 = time.perf_counter()
+trained_secs = []
+
+
+def _log_progress(idx, total, manifest, resumed):
     status = "RESUMED" if resumed else "TRAINED"
+    if not resumed:
+        trained_secs.append(float(manifest["elapsed_sec"]))
+    remaining = total - idx
+    if remaining == 0:
+        eta_str = "selesai"
+    elif trained_secs:
+        eta_sec = (sum(trained_secs) / len(trained_secs)) * remaining
+        finish_str = (datetime.now() + timedelta(seconds=eta_sec)).strftime("%H:%M")
+        eta_str = f"{format_duration(eta_sec)} (est. selesai ~{finish_str})"
+    else:
+        eta_str = "menghitung..."
+    elapsed_fold = format_duration(time.perf_counter() - fold_t0)
     v_tox = manifest["val_metrics"].get("toxicity", {}).get("macro_f1")
     v_pol = manifest["val_metrics"].get("polarization", {}).get("macro_f1")
     parts = []
@@ -927,12 +953,14 @@ out_dir = work_root / f"fold_{FOLD}"
         parts.append(f"val_tox={v_tox:.4f}")
     if v_pol is not None:
         parts.append(f"val_pol={v_pol:.4f}")
-    print(
+    tqdm.write(
         f"[{idx:02d}/{total:02d}] {status:7s} {manifest['run_id']} | "
         f"best_ep={manifest['best_epoch']} | steps={manifest['optimizer_steps']} "
         f"(ovf={manifest['overflow_steps']}) | {' '.join(parts)} | "
-        f"{manifest['elapsed_sec']:.1f}s | vram={manifest['peak_vram_gb']:.2f}GB"
+        f"sesi={format_duration(manifest['elapsed_sec'])} | "
+        f"fold={elapsed_fold} | eta={eta_str} | vram={manifest['peak_vram_gb']:.2f}GB"
     )
+
 
 summary_df, fold_manifest = run_fold_experiments(
     fold=FOLD,
@@ -945,11 +973,13 @@ summary_df, fold_manifest = run_fold_experiments(
     repo_root=repo_root,
     device=device,
     progress_callback=_log_progress,
+    show_progress=SHOW_PROGRESS,
 )
 
 print(f"\\n=== RINGKASAN FOLD {FOLD} ({fold_manifest['runs_completed']} sesi selesai) ===")
 display(summary_df)
-print(f"Total waktu fold {FOLD}: {fold_manifest['total_elapsed_sec'] / 60:.1f} menit")
+print(f"Total waktu fold {FOLD}: {format_duration(fold_manifest['total_elapsed_sec'])}")
+print(f"File progres live tersimpan di: {out_dir / f'fold_{FOLD}_progress.json'}")
 """,
             ),
             ("md", f"## 3. Visualisasi Kurva Validasi dan Ringkasan Skor Fold {fold_k}"),
