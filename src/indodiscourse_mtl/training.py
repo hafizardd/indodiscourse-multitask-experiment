@@ -7,6 +7,7 @@ import math
 import shutil
 import time
 from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,11 @@ import pandas as pd
 import torch
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import LambdaLR
+
+try:
+    from tqdm.auto import tqdm
+except ImportError:  # pragma: no cover - fallback when tqdm is unavailable
+    tqdm = None  # type: ignore[assignment]
 
 from indodiscourse_mtl.config import ConditionSpec, ExperimentConfig, RunSpec, build_run_matrix
 from indodiscourse_mtl.loss import compute_effective_batch_denominators, compute_microbatch_loss
@@ -29,6 +35,25 @@ from indodiscourse_mtl.utils import (
     sha256_file,
     write_json_atomic,
 )
+
+
+def format_duration(seconds: float) -> str:
+    """Format seconds into a compact duration (e.g. ``45s``, ``12m 08s``, ``2h 14m``)."""
+    total = max(0, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h {minutes:02d}m"
+    if minutes > 0:
+        return f"{minutes}m {secs:02d}s"
+    return f"{secs}s"
+
+
+def _emit_line(message: str, *, use_tqdm: bool = False) -> None:
+    if use_tqdm and tqdm is not None:
+        tqdm.write(message)
+    else:
+        print(message)
 
 
 def _collate_dynamic(
@@ -207,6 +232,8 @@ def train_single_run(
     model_factory: Callable[[ConditionSpec], torch.nn.Module] | None = None,
     grad_hook_before_step: Callable[[torch.nn.Module, int], None] | None = None,
     is_smoke_test: bool = False,
+    show_progress: bool = False,
+    run_label: str | None = None,
 ) -> dict[str, Any]:
     """Execute one complete STL or MTL training run following Chapter III Algorithm 1."""
     start_time = time.perf_counter()
@@ -266,92 +293,180 @@ def train_single_run(
         torch.cuda.reset_peak_memory_stats(target_device)
 
     global_window_idx = 0
-    for epoch in range(1, n_epochs + 1):
-        epoch_t0 = time.perf_counter()
-        model.train()
-        windows = partition_effective_batches(
-            epoch_train_orders[epoch - 1],
-            microbatch_size=microbatch_size,
-            grad_accum_steps=grad_accum_steps,
+    epoch_durations: list[float] = []
+    use_bar = bool(show_progress and tqdm is not None)
+    step_bar = (
+        tqdm(
+            total=total_steps,
+            desc=run_label or run.run_id,
+            unit="step",
+            leave=False,
+            dynamic_ncols=True,
+            mininterval=1.0,
         )
-        loss_sums: dict[str, float] = {t: 0.0 for t in run.condition.tasks}
-        total_loss_sum = 0.0
+        if use_bar
+        else None
+    )
+    try:
+        for epoch in range(1, n_epochs + 1):
+            epoch_t0 = time.perf_counter()
+            model.train()
+            windows = partition_effective_batches(
+                epoch_train_orders[epoch - 1],
+                microbatch_size=microbatch_size,
+                grad_accum_steps=grad_accum_steps,
+            )
+            loss_sums: dict[str, float] = {t: 0.0 for t in run.condition.tasks}
+            total_loss_sum = 0.0
 
-        for window in windows:
-            optimizer.zero_grad(set_to_none=True)
-            window_all = np.concatenate(window, axis=0)
-            window_targets = {
-                t: torch.as_tensor(
-                    labels_by_task[t][window_all], dtype=torch.long, device=target_device
-                )
-                for t in run.condition.tasks
-            }
-            denominators = compute_effective_batch_denominators(window_targets, cw_tensors)
-            window_loss_val = 0.0
-
-            for mb_idx in window:
-                input_ids, attention_mask = _collate_dynamic(
-                    input_ids_col, masks_col, mb_idx, pad_token_id, target_device
-                )
-                mb_targets = {
+            for win_pos, window in enumerate(windows, start=1):
+                optimizer.zero_grad(set_to_none=True)
+                window_all = np.concatenate(window, axis=0)
+                window_targets = {
                     t: torch.as_tensor(
-                        labels_by_task[t][mb_idx], dtype=torch.long, device=target_device
+                        labels_by_task[t][window_all], dtype=torch.long, device=target_device
                     )
                     for t in run.condition.tasks
                 }
-                with torch.amp.autocast(
-                    device_type=amp_device, dtype=torch.float16, enabled=use_fp16
-                ):
-                    logits_by_task = model(input_ids=input_ids, attention_mask=attention_mask)
-                mb_loss, mb_task_vals = compute_microbatch_loss(
-                    logits_by_task=logits_by_task,
-                    targets_by_task=mb_targets,
-                    class_weights=cw_tensors,
-                    denominators=denominators,
-                    condition=run.condition,
-                )
-                scaler.scale(mb_loss).backward()
-                window_loss_val += float(mb_loss.detach().item())
-                for t, val in mb_task_vals.items():
-                    loss_sums[t] += val
+                denominators = compute_effective_batch_denominators(window_targets, cw_tensors)
+                window_loss_val = 0.0
 
-            total_loss_sum += window_loss_val
+                for mb_idx in window:
+                    input_ids, attention_mask = _collate_dynamic(
+                        input_ids_col, masks_col, mb_idx, pad_token_id, target_device
+                    )
+                    mb_targets = {
+                        t: torch.as_tensor(
+                            labels_by_task[t][mb_idx], dtype=torch.long, device=target_device
+                        )
+                        for t in run.condition.tasks
+                    }
+                    with torch.amp.autocast(
+                        device_type=amp_device, dtype=torch.float16, enabled=use_fp16
+                    ):
+                        logits_by_task = model(input_ids=input_ids, attention_mask=attention_mask)
+                    mb_loss, mb_task_vals = compute_microbatch_loss(
+                        logits_by_task=logits_by_task,
+                        targets_by_task=mb_targets,
+                        class_weights=cw_tensors,
+                        denominators=denominators,
+                        condition=run.condition,
+                    )
+                    scaler.scale(mb_loss).backward()
+                    window_loss_val += float(mb_loss.detach().item())
+                    for t, val in mb_task_vals.items():
+                        loss_sums[t] += val
 
-            if use_fp16:
-                scaler.unscale_(optimizer)
-            if grad_hook_before_step is not None:
-                grad_hook_before_step(model, global_window_idx)
+                total_loss_sum += window_loss_val
 
-            all_finite = _all_grads_finite(model)
-            if all_finite:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=max_grad_norm)
                 if use_fp16:
-                    scale_before = scaler.get_scale()
-                    scaler.step(optimizer)
-                    scaler.update()
-                    if scaler.get_scale() >= scale_before:
+                    scaler.unscale_(optimizer)
+                if grad_hook_before_step is not None:
+                    grad_hook_before_step(model, global_window_idx)
+
+                all_finite = _all_grads_finite(model)
+                if all_finite:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=max_grad_norm)
+                    if use_fp16:
+                        scale_before = scaler.get_scale()
+                        scaler.step(optimizer)
+                        scaler.update()
+                        if scaler.get_scale() >= scale_before:
+                            scheduler.step()
+                            optimizer_steps += 1
+                        else:
+                            overflow_steps += 1
+                    else:
+                        optimizer.step()
                         scheduler.step()
                         optimizer_steps += 1
-                    else:
-                        overflow_steps += 1
                 else:
-                    optimizer.step()
-                    scheduler.step()
-                    optimizer_steps += 1
-            else:
-                if use_fp16:
-                    scaler.step(optimizer)
-                    scaler.update()
-                overflow_steps += 1
-            global_window_idx += 1
+                    if use_fp16:
+                        scaler.step(optimizer)
+                        scaler.update()
+                    overflow_steps += 1
+                global_window_idx += 1
 
-        val_metrics, val_score, val_preds = evaluate_model(
+                if step_bar is not None:
+                    step_bar.update(1)
+                    step_bar.set_postfix(
+                        ep=f"{epoch}/{n_epochs}",
+                        loss=f"{(total_loss_sum / win_pos):.4f}",
+                        lr=f"{scheduler.get_last_lr()[0]:.2e}",
+                        ovf=overflow_steps,
+                    )
+
+            if step_bar is not None:
+                step_bar.set_postfix(ep=f"{epoch}/{n_epochs}", phase="val", ovf=overflow_steps)
+
+            val_metrics, val_score, val_preds = evaluate_model(
+                model,
+                input_ids_col=input_ids_col,
+                masks_col=masks_col,
+                labels_by_task=labels_by_task,
+                meta_df=meta_df,
+                indices=val_indices,
+                condition=run.condition,
+                fold=run.fold,
+                seed=run.seed,
+                pad_token_id=pad_token_id,
+                eval_batch_size=eval_batch_size,
+                device=target_device,
+            )
+
+            is_best = val_score > best_score
+            if is_best:
+                best_score = val_score
+                best_epoch = epoch
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                best_val_metrics = val_metrics
+                best_val_preds = val_preds
+
+            epoch_elapsed = round(time.perf_counter() - epoch_t0, 2)
+            epoch_durations.append(epoch_elapsed)
+            epoch_record = {
+                "epoch": epoch,
+                "train_loss": round(total_loss_sum / max(len(windows), 1), 6),
+                "task_train_loss": {
+                    t: round(loss_sums[t] / max(len(windows), 1), 6) for t in run.condition.tasks
+                },
+                "val_selection_score": float(val_score),
+                "val_macro_f1": {t: float(val_metrics[t]["macro_f1"]) for t in run.condition.tasks},
+                "is_best_checkpoint": bool(is_best),
+                "lr_after_epoch": float(scheduler.get_last_lr()[0]),
+                "elapsed_sec": epoch_elapsed,
+            }
+            epoch_history.append(epoch_record)
+
+            if show_progress:
+                remaining_eps = n_epochs - epoch
+                avg_ep = sum(epoch_durations) / len(epoch_durations)
+                ep_eta = format_duration(avg_ep * remaining_eps) if remaining_eps > 0 else "0s"
+                f1_parts = " ".join(
+                    f"val_{t[:3]}={val_metrics[t]['macro_f1']:.4f}" for t in run.condition.tasks
+                )
+                best_mark = " ★ best" if is_best else ""
+                _emit_line(
+                    f"  ep {epoch}/{n_epochs} | loss={epoch_record['train_loss']:.4f} | "
+                    f"{f1_parts}{best_mark} | {format_duration(epoch_elapsed)} | "
+                    f"session_eta={ep_eta}",
+                    use_tqdm=use_bar,
+                )
+
+        if best_state is None or best_val_metrics is None or best_val_preds is None:
+            raise RuntimeError(f"No valid checkpoint saved for run {run.run_id}")
+
+        if step_bar is not None:
+            step_bar.set_postfix(ep=f"{n_epochs}/{n_epochs}", phase="test", ovf=overflow_steps)
+
+        model.load_state_dict({k: v.to(target_device) for k, v in best_state.items()})
+        test_metrics, test_score, test_preds = evaluate_model(
             model,
             input_ids_col=input_ids_col,
             masks_col=masks_col,
             labels_by_task=labels_by_task,
             meta_df=meta_df,
-            indices=val_indices,
+            indices=test_indices,
             condition=run.condition,
             fold=run.fold,
             seed=run.seed,
@@ -359,47 +474,9 @@ def train_single_run(
             eval_batch_size=eval_batch_size,
             device=target_device,
         )
-
-        is_best = val_score > best_score
-        if is_best:
-            best_score = val_score
-            best_epoch = epoch
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-            best_val_metrics = val_metrics
-            best_val_preds = val_preds
-
-        epoch_record = {
-            "epoch": epoch,
-            "train_loss": round(total_loss_sum / max(len(windows), 1), 6),
-            "task_train_loss": {
-                t: round(loss_sums[t] / max(len(windows), 1), 6) for t in run.condition.tasks
-            },
-            "val_selection_score": float(val_score),
-            "val_macro_f1": {t: float(val_metrics[t]["macro_f1"]) for t in run.condition.tasks},
-            "is_best_checkpoint": bool(is_best),
-            "lr_after_epoch": float(scheduler.get_last_lr()[0]),
-            "elapsed_sec": round(time.perf_counter() - epoch_t0, 2),
-        }
-        epoch_history.append(epoch_record)
-
-    if best_state is None or best_val_metrics is None or best_val_preds is None:
-        raise RuntimeError(f"No valid checkpoint saved for run {run.run_id}")
-
-    model.load_state_dict({k: v.to(target_device) for k, v in best_state.items()})
-    test_metrics, test_score, test_preds = evaluate_model(
-        model,
-        input_ids_col=input_ids_col,
-        masks_col=masks_col,
-        labels_by_task=labels_by_task,
-        meta_df=meta_df,
-        indices=test_indices,
-        condition=run.condition,
-        fold=run.fold,
-        seed=run.seed,
-        pad_token_id=pad_token_id,
-        eval_batch_size=eval_batch_size,
-        device=target_device,
-    )
+    finally:
+        if step_bar is not None:
+            step_bar.close()
 
     if target_device.type == "cuda":
         peak_vram_gb = round(torch.cuda.max_memory_allocated(target_device) / (1024**3), 3)
@@ -533,6 +610,7 @@ def run_fold_experiments(
     device: torch.device | None = None,
     model_factory: Callable[[ConditionSpec], torch.nn.Module] | None = None,
     progress_callback: Callable[[int, int, dict[str, Any], bool], None] | None = None,
+    show_progress: bool = True,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Run (or resume) up to 15 runs for one fold and write ``fold_{k}_manifest.json``."""
     out_root = Path(output_dir)
@@ -554,39 +632,111 @@ def run_fold_experiments(
     runs = build_run_matrix(cfg, fold=fold, conditions=conditions, seeds=seeds)
     manifests: list[dict[str, Any]] = []
     n_epochs = int(cfg.training["epochs"])
+    fold_t0 = time.perf_counter()
+    trained_durations: list[float] = []
+    use_fold_bar = bool(show_progress and tqdm is not None)
+    progress_path = out_root / f"fold_{fold}_progress.json"
 
-    for pos, run in enumerate(runs, start=1):
-        resumed = _copy_if_resumed(run.run_id, out_root, res_paths)
-        if resumed is not None:
-            manifests.append(resumed)
-            if progress_callback is not None:
-                progress_callback(pos, len(runs), resumed, True)
-            continue
-
-        epoch_orders = [
-            orders[train_order_key(run.fold, run.seed, e)] for e in range(1, n_epochs + 1)
-        ]
-        manifest = train_single_run(
-            run,
-            input_ids_col=input_ids_col,
-            masks_col=masks_col,
-            labels_by_task=labels_by_task,
-            meta_df=folds_df[["row_id", "text_id", "group_key"]],
-            epoch_train_orders=epoch_orders,
-            val_indices=val_idx,
-            test_indices=test_idx,
-            class_weights_raw=cw_raw,
-            pad_token_id=pad_id,
-            cfg=cfg,
-            output_dir=out_root,
-            device=device,
-            epochs=n_epochs,
-            model_factory=model_factory,
-            is_smoke_test=False,
+    fold_bar = (
+        tqdm(
+            total=len(runs),
+            desc=f"Fold {fold}",
+            unit="run",
+            leave=True,
+            dynamic_ncols=True,
         )
-        manifests.append(manifest)
-        if progress_callback is not None:
-            progress_callback(pos, len(runs), manifest, False)
+        if use_fold_bar
+        else None
+    )
+    try:
+        for pos, run in enumerate(runs, start=1):
+            resumed = _copy_if_resumed(run.run_id, out_root, res_paths)
+            is_resumed = resumed is not None
+            if is_resumed:
+                manifest = resumed
+            else:
+                if show_progress:
+                    rem_before = len(runs) - pos + 1
+                    eta_before = (
+                        format_duration(
+                            (sum(trained_durations) / len(trained_durations)) * rem_before
+                        )
+                        if trained_durations
+                        else "estimating..."
+                    )
+                    _emit_line(
+                        f"▶ [{pos:02d}/{len(runs):02d}] Starting {run.run_id} | "
+                        f"fold_eta={eta_before}",
+                        use_tqdm=use_fold_bar,
+                    )
+                epoch_orders = [
+                    orders[train_order_key(run.fold, run.seed, e)] for e in range(1, n_epochs + 1)
+                ]
+                manifest = train_single_run(
+                    run,
+                    input_ids_col=input_ids_col,
+                    masks_col=masks_col,
+                    labels_by_task=labels_by_task,
+                    meta_df=folds_df[["row_id", "text_id", "group_key"]],
+                    epoch_train_orders=epoch_orders,
+                    val_indices=val_idx,
+                    test_indices=test_idx,
+                    class_weights_raw=cw_raw,
+                    pad_token_id=pad_id,
+                    cfg=cfg,
+                    output_dir=out_root,
+                    device=device,
+                    epochs=n_epochs,
+                    model_factory=model_factory,
+                    is_smoke_test=False,
+                    show_progress=show_progress,
+                    run_label=f"[{pos:02d}/{len(runs):02d}] {run.run_id}",
+                )
+                trained_durations.append(float(manifest["elapsed_sec"]))
+
+            manifests.append(manifest)
+            remaining_runs = len(runs) - pos
+            avg_sec = sum(trained_durations) / len(trained_durations) if trained_durations else None
+            fold_eta_sec = round(avg_sec * remaining_runs, 1) if avg_sec is not None else 0.0
+            if remaining_runs == 0:
+                fold_eta_sec = 0.0
+            eta_utc = (
+                (datetime.now(timezone.utc) + timedelta(seconds=fold_eta_sec)).isoformat()
+                if remaining_runs > 0 and avg_sec is not None
+                else None
+            )
+            write_json_atomic(
+                progress_path,
+                {
+                    "fold": int(fold),
+                    "completed_runs": pos,
+                    "total_runs": len(runs),
+                    "remaining_runs": remaining_runs,
+                    "last_run_id": manifest["run_id"],
+                    "last_run_resumed": bool(is_resumed),
+                    "last_run_elapsed_sec": float(manifest["elapsed_sec"]),
+                    "trained_runs_count": len(trained_durations),
+                    "mean_trained_run_sec": round(avg_sec, 2) if avg_sec is not None else None,
+                    "fold_elapsed_sec": round(time.perf_counter() - fold_t0, 2),
+                    "estimated_remaining_sec": fold_eta_sec,
+                    "estimated_finish_utc": eta_utc,
+                    "updated_utc": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+            if fold_bar is not None:
+                fold_bar.update(1)
+                fold_bar.set_postfix(
+                    done=f"{pos}/{len(runs)}",
+                    last=format_duration(float(manifest["elapsed_sec"])),
+                    eta=format_duration(fold_eta_sec)
+                    if avg_sec is not None or remaining_runs == 0
+                    else "n/a",
+                )
+            if progress_callback is not None:
+                progress_callback(pos, len(runs), manifest, is_resumed)
+    finally:
+        if fold_bar is not None:
+            fold_bar.close()
 
     rows = []
     for m in manifests:
@@ -657,6 +807,7 @@ def run_smoke_test(
     repo_root: str | Path | None = None,
     device: torch.device | None = None,
     model_factory: Callable[[ConditionSpec], torch.nn.Module] | None = None,
+    show_progress: bool = False,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Run an excluded technical smoke test and extrapolate full 75-run wall-clock time."""
     out_root = Path(output_dir)
@@ -692,28 +843,42 @@ def run_smoke_test(
     runs = build_run_matrix(cfg, fold=fold, conditions=cond_names, seeds=[seed])
     cw_raw = fold_info["class_weights"]
     manifests = []
-    for run in runs:
-        rng = np.random.default_rng(np.random.SeedSequence([seed, fold, 1]))
-        epoch_orders = [rng.permutation(mini_train).astype(np.int32) for _ in range(n_epochs)]
-        m = train_single_run(
-            run,
-            input_ids_col=input_ids_col,
-            masks_col=masks_col,
-            labels_by_task=labels_by_task,
-            meta_df=folds_df[["row_id", "text_id", "group_key"]],
-            epoch_train_orders=epoch_orders,
-            val_indices=mini_val,
-            test_indices=mini_test,
-            class_weights_raw=cw_raw,
-            pad_token_id=pad_id,
-            cfg=cfg,
-            output_dir=out_root / "runs",
-            device=device,
-            epochs=n_epochs,
-            model_factory=model_factory,
-            is_smoke_test=True,
-        )
-        manifests.append(m)
+    use_smoke_bar = bool(show_progress and tqdm is not None)
+    smoke_bar = (
+        tqdm(total=len(runs), desc="Smoke test", unit="run", leave=True, dynamic_ncols=True)
+        if use_smoke_bar
+        else None
+    )
+    try:
+        for pos, run in enumerate(runs, start=1):
+            rng = np.random.default_rng(np.random.SeedSequence([seed, fold, 1]))
+            epoch_orders = [rng.permutation(mini_train).astype(np.int32) for _ in range(n_epochs)]
+            m = train_single_run(
+                run,
+                input_ids_col=input_ids_col,
+                masks_col=masks_col,
+                labels_by_task=labels_by_task,
+                meta_df=folds_df[["row_id", "text_id", "group_key"]],
+                epoch_train_orders=epoch_orders,
+                val_indices=mini_val,
+                test_indices=mini_test,
+                class_weights_raw=cw_raw,
+                pad_token_id=pad_id,
+                cfg=cfg,
+                output_dir=out_root / "runs",
+                device=device,
+                epochs=n_epochs,
+                model_factory=model_factory,
+                is_smoke_test=True,
+                show_progress=show_progress,
+                run_label=f"[smoke {pos}/{len(runs)}] {run.condition.name}",
+            )
+            manifests.append(m)
+            if smoke_bar is not None:
+                smoke_bar.update(1)
+    finally:
+        if smoke_bar is not None:
+            smoke_bar.close()
 
     full_steps = int(cfg.training["total_training_steps"])
     est_rows = []

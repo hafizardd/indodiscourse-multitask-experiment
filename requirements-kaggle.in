@@ -6,4 +6,5 @@ pandas
 pyarrow
 scikit-learn
 scipy
+tqdm
 transformers
