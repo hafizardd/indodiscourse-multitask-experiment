@@ -16,10 +16,13 @@ from indodiscourse_mtl.loss import compute_effective_batch_denominators, compute
 from indodiscourse_mtl.metrics import predict_from_logits
 from indodiscourse_mtl.model import IndoBERTweetClassifier
 from indodiscourse_mtl.training import (
+    format_duration,
     is_run_complete,
     partition_effective_batches,
+    run_fold_experiments,
     train_single_run,
 )
+from indodiscourse_mtl.utils import read_json, sha256_file, write_json_atomic
 
 
 def _tiny_model(tasks: tuple[str, ...]) -> IndoBERTweetClassifier:
@@ -206,3 +209,113 @@ def test_overflow_skips_update_and_holds_lr_scheduler(tmp_path: Path) -> None:
     # Because LR scheduler was held on window 0, after 1 valid step LR = lr_0 * (1 - 1/2).
     assert manifest["epoch_history"][0]["lr_after_epoch"] == pytest.approx(5e-5 * 0.5)
     assert is_run_complete(tmp_path / run.run_id)
+
+
+def test_format_duration_helper() -> None:
+    assert format_duration(0) == "0s"
+    assert format_duration(45.2) == "45s"
+    assert format_duration(125) == "2m 05s"
+    assert format_duration(3900) == "1h 05m"
+
+
+def test_progress_tracking_and_fold_progress_json(tmp_path: Path) -> None:
+    cfg = load_config()
+    small_raw = {
+        **cfg.raw,
+        "training": {**cfg.training, "epochs": 1},
+    }
+    small_cfg = type(cfg)(raw=small_raw, source_path=cfg.source_path)
+
+    prep_dir = tmp_path / "prepared"
+    prep_dir.mkdir()
+    n_rows = 20
+    folds_df = pd.DataFrame(
+        {
+            "row_id": np.arange(n_rows, dtype=np.int64),
+            "text_id": [f"t-{i}" for i in range(n_rows)],
+            "text": [f"sample text {i}" for i in range(n_rows)],
+            "toxicity_label": np.array([0, 1] * 10, dtype=np.int64),
+            "polarized_label": np.array([0, 0, 1, 1] * 5, dtype=np.int64),
+            "joint_label": np.array([0, 2, 1, 3] * 5, dtype=np.int64),
+            "group_key": [f"g-{i}" for i in range(n_rows)],
+            "fold": np.array([1, 2, 3, 4, 5] * 4, dtype=np.int64),
+        }
+    )
+    tokens_df = pd.DataFrame(
+        {
+            "row_id": np.arange(n_rows, dtype=np.int64),
+            "input_ids": [[1, 2, 3, 4] for _ in range(n_rows)],
+            "attention_mask": [[1, 1, 1, 1] for _ in range(n_rows)],
+            "token_length": np.full(n_rows, 4, dtype=np.int32),
+            "is_truncated": np.zeros(n_rows, dtype=np.int8),
+        }
+    )
+    rot_weights = {
+        "1": {
+            "fold": 1,
+            "test_fold": 1,
+            "val_fold": 2,
+            "train_folds": [3, 4, 5],
+            "train_rows": 12,
+            "val_rows": 4,
+            "test_rows": 4,
+            "class_weights": {"toxicity": [1.0, 1.0], "polarization": [1.0, 1.0]},
+        }
+    }
+    train_idx = folds_df.index[folds_df["fold"].isin([3, 4, 5])].to_numpy(dtype=np.int32)
+    orders = {"fold1_seed42_epoch1": train_idx}
+
+    folds_df.to_parquet(prep_dir / "sample.parquet", index=False)
+    folds_df.to_parquet(prep_dir / "fold_assignments.parquet", index=False)
+    write_json_atomic(prep_dir / "rotation_and_weights.json", rot_weights)
+    np.savez_compressed(prep_dir / "train_orders.npz", **orders)
+    tokens_df.to_parquet(prep_dir / "tokenized_inputs.parquet", index=False)
+
+    artifacts = {}
+    for name in (
+        "sample.parquet",
+        "fold_assignments.parquet",
+        "rotation_and_weights.json",
+        "train_orders.npz",
+        "tokenized_inputs.parquet",
+    ):
+        artifacts[name] = {"sha256": sha256_file(prep_dir / name)}
+
+    write_json_atomic(
+        prep_dir / "prep_manifest.json",
+        {
+            "status": "ready",
+            "expected_rows": n_rows,
+            "tokenization": {"pad_token_id": 0},
+            "artifacts": artifacts,
+        },
+    )
+
+    out_dir = tmp_path / "fold_1"
+    callback_calls: list[tuple[int, int, str, bool]] = []
+    summary_df, fold_manifest = run_fold_experiments(
+        fold=1,
+        prep_dir=prep_dir,
+        output_dir=out_dir,
+        cfg=small_cfg,
+        conditions=["stl_toxicity", "mtl_lambda_05"],
+        seeds=[42],
+        device=torch.device("cpu"),
+        model_factory=lambda c: _tiny_model(c.tasks),
+        progress_callback=lambda i, t, m, r: callback_calls.append((i, t, m["run_id"], r)),
+        show_progress=True,
+    )
+    assert len(summary_df) == 2
+    assert fold_manifest["runs_completed"] == 2
+    assert len(callback_calls) == 2
+    assert callback_calls[0][:2] == (1, 2)
+    assert callback_calls[1][:2] == (2, 2)
+
+    prog = read_json(out_dir / "fold_1_progress.json")
+    assert prog["fold"] == 1
+    assert prog["completed_runs"] == 2
+    assert prog["total_runs"] == 2
+    assert prog["remaining_runs"] == 0
+    assert prog["estimated_remaining_sec"] == 0.0
+    assert prog["trained_runs_count"] == 2
+    assert prog["mean_trained_run_sec"] is not None
